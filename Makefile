@@ -22,6 +22,7 @@ setup:
 # The single command a grader runs. Must recreate your reported results.
 reproduce:
 	$(PY) -m src.p5 --config config.yaml
+	$(PY) -c "import json,csv; m=json.load(open('results/metrics.json')); rows=[{'nu':r['nu'],**r['per_category']} for r in m['one_class']['runs']]; w=csv.DictWriter(open('results/per_category_detection.csv','w',newline=''),fieldnames=list(rows[0])); w.writeheader(); w.writerows(rows)"
 
 smoke:
 	$(PY) -m src.p5 --config config.yaml --synthetic
@@ -36,4 +37,4 @@ lint:
 	$(PY) -m py_compile src/*.py tests/*.py
 
 clean:
-	rm -f results/*.png results/*.json
+	rm -f results/*.png results/*.json results/*.csv

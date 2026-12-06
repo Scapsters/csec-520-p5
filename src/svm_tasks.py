@@ -26,8 +26,18 @@ import time  # noqa: F401  (for time.perf_counter)
 import numpy as np  # noqa: F401
 import pandas as pd  # noqa: F401
 
+from sklearn.compose import ColumnTransformer
+from sklearn.model_selection import GridSearchCV, StratifiedKFold, cross_val_score
+from sklearn.pipeline import make_pipeline
+from sklearn.preprocessing import OneHotEncoder, StandardScaler
+from sklearn.svm import LinearSVC, OneClassSVM, SVC
+
 from .data import CATEGORICAL  # noqa: F401  ["proto", "service", "state"]
 from .metrics import binary_metrics, per_category_detection  # noqa: F401
+
+
+def _numeric_columns(X):
+    return [c for c in X.columns if c not in CATEGORICAL]
 
 
 def build_preprocessor(cfg: dict):
@@ -41,7 +51,17 @@ def build_preprocessor(cfg: dict):
       * keep feature names available, so Task 1 can report which features carry weight
         (a fitted ColumnTransformer has get_feature_names_out()).
     """
-    raise NotImplementedError("TODO preprocessing: build_preprocessor in src/svm_tasks.py")
+    return ColumnTransformer(
+        transformers=[
+            ("cat",
+             OneHotEncoder(min_frequency=int(cfg["data"]["min_category_count"]),
+                           handle_unknown="ignore",
+                           sparse_output=False),
+             CATEGORICAL),
+            ("num", StandardScaler(), _numeric_columns),
+        ],
+        sparse_threshold=0.0,
+    )
 
 
 def task1_linear(X_train, y_train, X_test, y_test, cfg: dict, make_preprocessor) -> dict:
@@ -59,7 +79,41 @@ def task1_linear(X_train, y_train, X_test, y_test, cfg: dict, make_preprocessor)
                   "cv_f1": optional}, ...one per C...],
        "top_features": [{"feature": name, "weight": w}, ...the 10 largest |w|, largest first]}
     """
-    raise NotImplementedError("TODO Task 1: task1_linear in src/svm_tasks.py")
+    seed = int(cfg["seed"])
+    max_iter = int(cfg["linear"]["max_iter"])
+    cv = StratifiedKFold(n_splits=5, shuffle=True, random_state=seed)
+
+    sweep = []
+    cv_f1 = {}
+    for C in (float(c) for c in cfg["linear"]["C"]):
+        model = make_pipeline(make_preprocessor(),
+                              LinearSVC(C=C, max_iter=max_iter, random_state=seed))
+        model.fit(X_train, y_train)
+        score = float(np.mean(cross_val_score(model, X_train, y_train,
+                                              scoring="f1", cv=cv)))
+        cv_f1[C] = score
+        sweep.append({
+            "C": C,
+            "train": binary_metrics(y_train, model.predict(X_train)),
+            "test": binary_metrics(y_test, model.predict(X_test)),
+            "cv_f1": score,
+        })
+
+    best_c = max(cv_f1, key=cv_f1.get)
+    final = make_pipeline(make_preprocessor(),
+                          LinearSVC(C=best_c, max_iter=max_iter, random_state=seed))
+    t0 = time.perf_counter()
+    final.fit(X_train, y_train)
+    train_seconds = time.perf_counter() - t0
+
+    metrics = binary_metrics(y_test, final.predict(X_test))
+    coef = final.steps[-1][1].coef_.ravel()
+    names = final.steps[0][1].get_feature_names_out()
+    order = np.argsort(-np.abs(coef), kind="stable")[:10]
+    top_features = [{"feature": str(names[i]), "weight": float(coef[i])} for i in order]
+
+    return {"C": best_c, **metrics, "train_seconds": train_seconds,
+            "sweep": sweep, "top_features": top_features}
 
 
 def task2_rbf(X_sub, y_sub, X_test, y_test, cfg: dict, make_preprocessor) -> dict:
@@ -78,7 +132,38 @@ def task2_rbf(X_sub, y_sub, X_test, y_test, cfg: dict, make_preprocessor) -> dic
        "grid": [{"C": C, "gamma": g, "train_f1": mean train F1, "cv_f1": mean CV F1},
                 ...all 16 settings...]}
     """
-    raise NotImplementedError("TODO Task 2: task2_rbf in src/svm_tasks.py")
+    seed = int(cfg["seed"])
+    grid = GridSearchCV(
+        make_pipeline(make_preprocessor(), SVC(kernel="rbf")),
+        param_grid={"svc__C": [float(c) for c in cfg["rbf"]["C"]],
+                    "svc__gamma": [float(g) for g in cfg["rbf"]["gamma"]]},
+        scoring="f1",
+        cv=StratifiedKFold(n_splits=int(cfg["rbf"]["cv_folds"]), shuffle=True,
+                           random_state=seed),
+        return_train_score=True,
+        n_jobs=int(cfg["n_jobs"]),
+    )
+    grid.fit(X_sub, y_sub)
+
+    r = grid.cv_results_
+    rows = [{"C": float(r["param_svc__C"][i]),
+             "gamma": float(r["param_svc__gamma"][i]),
+             "train_f1": float(r["mean_train_score"][i]),
+             "cv_f1": float(r["mean_test_score"][i])}
+            for i in range(len(r["mean_train_score"]))]
+
+    best_c = float(grid.best_params_["svc__C"])
+    best_g = float(grid.best_params_["svc__gamma"])
+    model = make_pipeline(make_preprocessor(),
+                          SVC(kernel="rbf", C=best_c, gamma=best_g))
+    t0 = time.perf_counter()
+    model.fit(X_sub, y_sub)
+    train_seconds = time.perf_counter() - t0
+
+    return {"C": best_c, "gamma": best_g,
+            **binary_metrics(y_test, model.predict(X_test)),
+            "n_support_vectors": int(model.steps[-1][1].support_vectors_.shape[0]),
+            "train_seconds": train_seconds, "grid": rows}
 
 
 def task3_one_class(X_sub, y_sub, X_test, y_test, cat_test, cfg: dict, make_preprocessor) -> dict:
@@ -96,4 +181,38 @@ def task3_one_class(X_sub, y_sub, X_test, y_test, cat_test, cfg: dict, make_prep
        "runs": [{"nu": nu, "detection_rate": recall on the testing set, "fpr": ...,
                  "per_category": per_category_detection(pred, cat_test)}, ...one per nu...]}
     """
-    raise NotImplementedError("TODO Task 3: task3_one_class in src/svm_tasks.py")
+    seed = int(cfg["seed"])
+    nus = [float(nu) for nu in cfg["one_class"]["nu"]]
+    X_normal = X_sub[y_sub == 0]
+
+    models, runs = {}, []
+    for nu in nus:
+        model = make_pipeline(make_preprocessor(), OneClassSVM(kernel="rbf", nu=nu))
+        model.fit(X_normal)
+        models[nu] = model
+        pred = (model.predict(X_test) == -1).astype(int)
+        m = binary_metrics(y_test, pred)
+        runs.append({"nu": nu, "detection_rate": m["recall"], "fpr": m["fpr"],
+                     "precision": m["precision"], "f1": m["f1"],
+                     "per_category": per_category_detection(pred, cat_test)})
+
+    cv = StratifiedKFold(n_splits=5, shuffle=True, random_state=seed)
+    fold_f1 = {nu: [] for nu in nus}
+    for tr, va in cv.split(X_sub, y_sub):
+        X_fit = X_sub.iloc[tr][y_sub[tr] == 0]
+        for nu in nus:
+            m = make_pipeline(make_preprocessor(), OneClassSVM(kernel="rbf", nu=nu))
+            m.fit(X_fit)
+            pred = (m.predict(X_sub.iloc[va]) == -1).astype(int)
+            fold_f1[nu].append(binary_metrics(y_sub[va], pred)["f1"])
+    cv_f1 = {nu: float(np.mean(v)) for nu, v in fold_f1.items()}
+    selected_nu = max(nus, key=cv_f1.get)
+
+    chosen = float(cfg["one_class"]["chosen_nu"])
+    run = next(r for r in runs if r["nu"] == chosen)
+    return {"nu": chosen,
+            "precision": run["precision"], "recall": run["detection_rate"],
+            "f1": run["f1"], "fpr": run["fpr"],
+            "n_support_vectors": int(models[chosen].steps[-1][1].support_vectors_.shape[0]),
+            "runs": runs,
+            "cv_selection_f1": cv_f1, "selected_nu_cv": selected_nu}

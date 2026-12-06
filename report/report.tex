@@ -1,0 +1,175 @@
+\documentclass[conference]{IEEEtran}
+\usepackage{cite}
+\usepackage{amsmath}
+\usepackage{graphicx}
+\usepackage{booktabs}
+
+\begin{document}
+
+\title{Support Vector Machines for Network Intrusion Detection on UNSW-NB15}
+\author{\IEEEauthorblockN{Scott Happy (RIT ID: sdh8796)}
+\IEEEauthorblockA{CSEC 520/620 -- Cyber Analytics \& Machine Learning\\
+Rochester Institute of Technology \\ Project 5 (Bonus), December 2026}}
+\maketitle
+
+\begin{abstract}
+We compare three support vector machines for binary intrusion detection on the official UNSW-NB15 partition: a linear SVM over five $C$ values, an RBF SVM tuned by $4\times4$ grid search with 5-fold CV, and a one-class SVM trained only on normal traffic. On a seeded 20,000-row subsample the tuned RBF SVM ($C=100$, $\gamma=0.01$, CV F1 $0.957$) attains the best test performance: precision $0.760$, recall $0.992$, F1 $0.861$, FPR $0.385$; the linear SVM reaches F1 $0.853$ and the one-class SVM only $0.479$, flagging almost solely the Generic family. With a $44.9\%$ normal base rate (37,000 flows/day), every default threshold emits 2,100--14,800 false alerts per day against a 200-alert budget, so we recommend the RBF SVM with its decision threshold calibrated to that budget, plus an evasion analysis for the linear weights.
+\end{abstract}
+
+\section{Introduction}
+Network intrusion detection must separate benign flows from attacks at high throughput with few false alerts. This project applies support vector machines (SVMs) to UNSW-NB15 \cite{moustafa2015}, predicting the binary \texttt{label} (0 = normal, 1 = attack) from 42 flow features (protocol, service, state and 39 numeric statistics). We build and compare (i) a linear SVM over five values of the regularization parameter $C$, (ii) an RBF-kernel SVM tuned by grid search with cross-validation on a seeded 20,000-row stratified subsample, and (iii) a one-class SVM trained only on normal rows as an anomaly detector. All model selection uses training data only; the official testing set (82,332 flows) is touched once, for final numbers. We close with a deployment recommendation for an operator who can review 200 alerts per day, and an evasion analysis based on the linear model's weights.
+
+\section{Related Work}
+Cortes and Vapnik \cite{cortes1995} introduced the soft-margin SVM: a maximum-margin hyperplane penalizing training errors by $C$, extended to non-separable data by the kernel trick. Hsu, Chang and Lin \cite{hsu2003} give the practical recipe used here: scale features, then jointly grid-search $(C,\gamma)$ with cross-validation; their guide also covers the one-class ($\nu$-SVM), where $\nu$ bounds the training-error and support-vector fractions. Moustafa and Slay \cite{moustafa2015} describe UNSW-NB15: 49-column flow records mixing real background traffic with nine synthesized attack families.
+
+\section{Implementation}
+\textbf{Preprocessing (no leakage).} We drop \texttt{id} and keep \texttt{attack\_cat} for per-category analysis only. A \texttt{ColumnTransformer} one-hot encodes \texttt{proto}/\texttt{service}/\texttt{state} with \texttt{OneHotEncoder(min\_frequency=50, handle\_unknown="ignore")}, so categories seen fewer than 50 times in training pool into a single catch-all column, and standardizes the 39 numeric columns; the result is 188 features. The encoder and scaler live inside one sklearn \texttt{Pipeline} with the classifier and are fit on training data only.
+
+\textbf{Subsample and tuning protocol.} RBF and one-class models train on a stratified random sample of 20,000 training rows (seed 42; $68.1\%$ attack, matching the full training set). $C$ for the linear SVM is chosen by 5-fold stratified CV F1 on the \emph{full} training set; the RBF $(C,\gamma)$ pair by 5-fold CV F1 on the subsample; $\nu$ by 5-fold CV on the subsample, fitting on each fold's normal rows and scoring F1 on held-out rows. The testing set is never used for tuning. Environment: 32-core Linux, Python 3.12, scikit-learn 1.10; the full \texttt{make reproduce} run takes 434\,s.
+
+\section{Data Analysis and Performance}
+
+\subsection{Task 1: Linear SVM}
+Table~\ref{tab:sweep} reports the sweep. CV F1 is nearly flat in $C$ (0.9538--0.9547) and selects $C=100$; test F1 is $0.853$ with recall $0.986$ and FPR $0.399$. Training FPR ($\sim0.185$) is roughly half the test FPR, evidence of distribution shift: the training partition is $68.1\%$ attacks, the test partition $55.1\%$, and CV cannot see that shift. Fig.~\ref{fig:c} plots F1 against $C$.
+
+\begin{table*}[t]
+\centering\footnotesize
+\caption{Linear SVM sweep (all metrics on the official testing set unless labeled train).}
+\label{tab:sweep}
+\begin{tabular}{lcccccccc}
+\toprule
+$C$ & CV F1 (5-fold) & train F1 & train FPR & test prec. & test rec. & test F1 & test FPR \\
+\midrule
+0.01 & 0.9538 & 0.9538 & 0.190 & 0.749 & 0.985 & 0.851 & 0.404 \\
+0.1  & 0.9542 & 0.9543 & 0.187 & 0.751 & 0.985 & 0.852 & 0.401 \\
+1    & 0.9545 & 0.9545 & 0.185 & 0.751 & 0.985 & 0.853 & 0.400 \\
+10   & 0.9547 & 0.9546 & 0.185 & 0.751 & 0.985 & 0.853 & 0.399 \\
+100  & \textbf{0.9547} & 0.9549 & 0.185 & \textbf{0.752} & \textbf{0.986} & \textbf{0.853} & \textbf{0.399} \\
+\bottomrule
+\end{tabular}
+\end{table*}
+
+\begin{table}[t]
+\centering\footnotesize
+\caption{Ten largest $|\mathbf{w}|$ at $C=100$ (positive $w$ = evidence for attack).}
+\label{tab:weights}
+\begin{tabular}{lr}
+\toprule
+feature & $w$ \\
+\midrule
+\texttt{cat\_\_proto\_tcp} & $-7.60$ \\
+\texttt{cat\_\_state\_rst} & $+6.04$ \\
+\texttt{num\_\_dload} & $-4.46$ \\
+\texttt{num\_\_dttl} & $+4.20$ \\
+\texttt{num\_\_dpkts} & $+2.96$ \\
+\texttt{cat\_\_proto\_infrequent} & $-2.54$ \\
+\texttt{num\_\_dloss} & $-2.39$ \\
+\texttt{cat\_\_state\_con} & $-2.18$ \\
+\texttt{cat\_\_proto\_arp} & $-1.59$ \\
+\texttt{cat\_\_service\_dns} & $+1.55$ \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+The weights (Table~\ref{tab:weights}) read attacks as deviations from an ordinary TCP session. \texttt{state\_rst} ($+6.0$): resets without a completed handshake are rare in legitimate traffic and typical of scans and some DoS. \texttt{dttl} ($+4.2$) and \texttt{dpkts} ($+3.0$): unusual return-path TTLs and many packets to the client suggest crafted stacks or flood-style responses. \texttt{service\_dns} ($+1.5$): DNS is attack-leaning (tunneling, amplification, C2). Conversely \texttt{proto\_tcp} ($-7.6$), \texttt{state\_con} ($-2.2$) and \texttt{proto\_arp} ($-1.6$) encode everyday traffic as normal-leaning, \texttt{dload}/\texttt{dloss} ($-4.5/-2.4$) say healthy loss-free downlinks look benign, and the pooled rare-protocol bucket ($-2.5$) is normal-leaning here. Final fit: 23.1\,s on 175,341 rows.
+
+\begin{figure}[t]
+\centering\includegraphics[width=0.9\columnwidth]{../results/linear_c_sweep.png}
+\caption{Linear SVM: train and test F1 vs.\ $C$ (log scale).}
+\label{fig:c}
+\end{figure}
+
+\subsection{Task 2: RBF SVM and Tuning}
+Fig.~\ref{fig:rbf} shows the $4\times4$ CV grid on the subsample. The best cell is $C=100$, $\gamma=0.01$ (CV F1 $0.9573$); refit, it reaches test precision $0.760$, recall $0.992$, F1 $0.861$, FPR $0.385$ with 2,702 support vectors. The refit takes 1.8\,s on 20,000 rows (the whole 80-fit grid search took 116\,s wall-clock), versus 23.1\,s for the linear fit on 175,341 rows: per row the costs are comparable, but the kernel model cannot be grown to the full partition as cheaply, which is why it trains on the subsample.
+
+Underfitting (high bias, train $\approx$ CV and both low) appears at small $C$ and small $\gamma$: at $C=0.1$, $\gamma=0.001$ train F1 is $0.9456$ against CV $0.9455$ --- the boundary is too smooth to separate the classes. Overfitting (large train--CV gap) appears where $C$ and $\gamma$ are both large: at $C=100$, $\gamma=1$ train F1 is $0.9979$ but CV F1 falls to $0.9411$ (gap $+0.057$), and at $C=10$, $\gamma=1$ train is $0.9934$ vs CV $0.9458$: narrow spikes around training points that do not generalize. The optimum sits between these regimes.
+
+\begin{figure}[t]
+\centering\includegraphics[width=0.9\columnwidth]{../results/rbf_heatmap.png}
+\caption{RBF SVM: CV F1 with train$-$CV gap in each cell of the $C\times\gamma$ grid. Low gap + low CV F1 = underfit; large gap = overfit.}
+\label{fig:rbf}
+\end{figure}
+
+\subsection{Task 3: One-Class SVM}
+The one-class model sees only the $\sim$9,300 normal subsample rows. CV selects $\nu=0.1$ (CV F1 $0.556/0.579/0.616$ for $\nu=0.01/0.05/0.1$). Table~\ref{tab:oc} gives testing-set behavior: even at $\nu=0.1$ the detector flags only $35.7\%$ of attacks while producing a $16.4\%$ FPR; precision is highest at $\nu=0.01$ ($0.863$) where detection is worst ($0.298$). Per-category detection (Table~\ref{tab:percat}, Fig.~\ref{fig:percat}) shows the model misses almost everything: at $\nu=0.1$, Generic is detected at $0.627$ and Worms at $0.227$, while Analysis, Backdoor, DoS, Exploits and Fuzzers sit at $0.13$--$0.19$ and Reconnaissance and Shellcode at $0.08$.
+
+\begin{table}[t]
+\centering\footnotesize
+\caption{One-class SVM on the testing set (selected $\nu=0.1$).}
+\label{tab:oc}
+\begin{tabular}{lccccc}
+\toprule
+$\nu$ & CV F1 & detect. & FPR & prec. & F1 \\
+\midrule
+0.01 & 0.556 & 0.298 & 0.058 & 0.863 & 0.443 \\
+0.05 & 0.579 & 0.319 & 0.104 & 0.790 & 0.454 \\
+0.1  & \textbf{0.616} & \textbf{0.357} & 0.164 & 0.727 & \textbf{0.479} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{table}[t]
+\centering\footnotesize
+\caption{Detection rate per attack category.}
+\label{tab:percat}
+\begin{tabular}{lccc}
+\toprule
+category & $\nu{=}0.01$ & $\nu{=}0.05$ & $\nu{=}0.1$ \\
+\midrule
+Analysis & 0.071 & 0.080 & 0.130 \\
+Backdoor & 0.089 & 0.098 & 0.149 \\
+DoS & 0.098 & 0.115 & 0.170 \\
+Exploits & 0.104 & 0.141 & 0.182 \\
+Fuzzers & 0.088 & 0.126 & 0.189 \\
+Generic & \textbf{0.592} & \textbf{0.601} & \textbf{0.627} \\
+Reconnaissance & 0.032 & 0.044 & 0.078 \\
+Shellcode & 0.034 & 0.040 & 0.079 \\
+Worms & 0.205 & 0.205 & 0.227 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+The misses are explainable. Trained only on normals, the model learns the envelope of benign flow statistics; attacks reusing ordinary TCP/UDP with common services and in-range counts, durations and rates fall \emph{inside} it and score normal. The subtle low-volume families (Reconnaissance, Shellcode, Backdoor, Analysis) are least detectable, while Generic contains odd flag/duration/size combinations that stick out. With $\gamma=$\texttt{scale} over 188 standardized dimensions, distances dilute and the envelope widens.
+
+\begin{figure}[t]
+\centering\includegraphics[width=0.9\columnwidth]{../results/one_class_per_category.png}
+\caption{One-class SVM: detection rate per attack category for each $\nu$.}
+\label{fig:percat}
+\end{figure}
+
+\subsection{Task 4: Comparison and Deployment}
+Table~\ref{tab:comp} compares the three models on the testing set. With 82,332 test flows ($55.1\%$ attack) the day-equivalent normal volume is 37,000 flows, so an operator who reviews 200 alerts per day can tolerate at most FPR $\approx 200/37{,}000 = 0.005$. At default thresholds the models would raise $14{,}767$ (linear), $14{,}230$ (RBF) and $2{,}142$--$6{,}075$ (one-class, $\nu=0.01$--$0.1$) false alerts per day --- 11 to 74 times the budget. \textbf{None of the default-threshold models is deployable as-is}; the choice is which detector to calibrate.
+
+\begin{table}[t]
+\centering\footnotesize
+\caption{Comparison on the official testing set (numbers from \texttt{results/metrics.json}).}
+\label{tab:comp}
+\begin{tabular}{llccccc}
+\toprule
+model & setting & prec. & rec. & F1 & FPR \\
+\midrule
+linear SVM & $C=100$ & 0.752 & 0.986 & 0.853 & 0.399 \\
+RBF SVM & $C{=}100,\ \gamma{=}0.01$ & \textbf{0.760} & \textbf{0.992} & \textbf{0.861} & \textbf{0.385} \\
+one-class & $\nu=0.1$ & 0.727 & 0.357 & 0.479 & 0.164 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+We would deploy the \textbf{RBF binary SVM with its decision threshold calibrated to the alert budget}: best test F1 ($0.861$) and recall ($0.992$), and its \texttt{decision\_function} lets the operator rank alerts to keep false alerts $\le 200$/day by moving the threshold (at lower recall); the linear SVM is a near-equivalent fallback ($0.853$) without kernel cost at inference. The one-class model is unsuitable as primary detector: at its best FPR point it misses $64\%$ of attacks and every family except Generic.
+
+\textbf{Evasion of the linear model.} An attacker who learned $\mathbf{w}$ would minimize $\mathbf{w}\cdot\mathbf{x}$. Cheap moves target large-weight, payload-controlled features: complete handshakes instead of resets (\texttt{state\_rst}), keep return TTLs and packet counts in normal ranges (\texttt{dttl}, \texttt{dpkts}), avoid lossy low-volume downlinks (\texttt{dloss}, \texttt{dload}), and stay on tcp/udp with web services (\texttt{proto\_tcp}, \texttt{service\_dns}). Hard to change: \texttt{ct\_\_*} connection-history statistics (the victim network's prior connections; erasing reconnaissance tips off the target), \texttt{tcprtt}/\texttt{synack}/\texttt{ackdat} (path RTT and handshake timing), and \texttt{trans\_depth}/\texttt{response\_body\_len} (the target service's own behavior). Evading also requires shifting many standardized features at once; a coordinated whole-vector shift is itself unusual and visible to a retrained or ensemble model.
+
+\section{Conclusion}
+Three SVMs were compared on the official UNSW-NB15 partition with leakage-free pipelines and training-only tuning. The tuned RBF SVM edges out the linear one (test F1 $0.861$ vs $0.853$); the one-class SVM is a poor sole detector at flow-statistic level, catching mainly the Generic family. Two lessons dominate: the train/test distribution shift ($68.1\%$ vs $55.1\%$ attacks) makes CV scores optimistic about test performance, and no default threshold fits a 200-alerts/day budget, so deployment is a threshold-calibration problem, not just a model-choice one. Future work: precision--recall operating-point calibration, class-weighted variants, and evaluation on independent captures.
+
+\begin{thebibliography}{9}
+\bibitem{cortes1995} C. Cortes and V. Vapnik, ``Support-vector networks,'' \emph{Machine Learning}, vol. 20, no. 3, pp. 273--297, 1995.
+\bibitem{hsu2003} C.-W. Hsu, C.-C. Chang and C.-J. Lin, ``A practical guide to support vector classification,'' Dept. of Computer Science, National Taiwan University, Tech. Rep., 2003.
+\bibitem{moustafa2015} N. Moustafa and J. Slay, ``UNSW-NB15: A comprehensive data set for network intrusion detection systems (UNSW-NB15 dataset),'' in \emph{Proc. MilCIS}, 2015.
+\end{thebibliography}
+
+\appendix
+\section*{Appendix: Code Pointers}
+\texttt{src/svm\_tasks.py}: \texttt{build\_preprocessor} (ColumnTransformer: OneHotEncoder \texttt{min\_frequency=50} pooling rare categories into a catch-all column + StandardScaler; fit on training data only, inside each Pipeline), \texttt{task1\_linear} (sweep, CV-chosen $C$, top-10 $|w|$), \texttt{task2\_rbf} (GridSearchCV $4\times4\times5$-fold, timed refit), \texttt{task3\_one\_class} (OneClassSVM on normal rows; $\nu$ by CV, in \texttt{cv\_selection\_f1}). Grids/seed: \texttt{config.yaml}. \texttt{make setup} $\rightarrow$ CSVs in \texttt{data/} $\rightarrow$ \texttt{make reproduce} (434\,s). Artifacts: \texttt{results/metrics.json}, three figures, \texttt{per\_category\_detection.csv}.
+
+\end{document}
